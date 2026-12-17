@@ -42,7 +42,7 @@ By default, opening a patch file will do some of the steps below for you automat
 2. Ensure EmuHawk is running the patched ROM.
 3. In EmuHawk, go to `Tools > Lua Console`. This window must stay open while playing.
 4. In the Lua Console window, go to `Script > Open Script...`.
-5. Navigate to your Archipelago install folder and open `data/lua/Connector.lua`.
+5. Navigate to your Archipelago install folder and open `SNI/lua/Connector.lua`.
 6. The emulator and client will eventually connect to each other. The SNES Client window should indicate that it connected and recognized Mega Man 7.
 7. To connect the client to the server, enter your room's address and port, such as `archipelago.gg:38281`, into the top text field of the client and click Connect.
 
