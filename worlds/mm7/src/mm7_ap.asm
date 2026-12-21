@@ -3,6 +3,15 @@
 
 hirom
 
+; SRAM configuration
+!AP_SRAM_BOSS_FLAGS = $306005
+
+org $C0FFD6
+    db $02
+
+org $C0FFD8
+    db $03
+
 ; ============================================
 ; AP WRAM layout
 ; Using $7E1FA1-$7E1FDF.
@@ -197,10 +206,6 @@ org $C03DF6
 ; New-game setup
 ; ============================================
 
-; ============================================
-; New-game setup
-; ============================================
-
 org $C00C22
     JSL AP_ClearRuntime
     JSL AP_InitIntroStageFlag
@@ -217,11 +222,11 @@ org $C00C22
     ; Set resources after all initialization.
     JSL AP_SetStartingResources
 
-    ; Replace the remaining vanilla initialization, including:
-    ;   STZ $0BA6
-    ;   STZ $0BA7
+    ; Restore defeated bosses from SRAM.
+    JSL AP_LoadBossFlags
+
     fillbyte $EA
-    fill $0A
+    fill $06
 
 assert pc() == $C00C48
 ; Vanilla RTS remains at $C00C48.
@@ -1582,6 +1587,9 @@ AP_StageExitAPOnlyBossGate:
     LDA.l AP_BossBitMaskTable,x
     ORA.l !AP_BOSS_FLAGS
     STA.l !AP_BOSS_FLAGS
+
+    ; SRAM: persist the defeated boss bitmap.
+    STA.l !AP_SRAM_BOSS_FLAGS
 
     PLX
     PLP
@@ -5215,3 +5223,73 @@ AP_IsSplitWilyD:
     RTL
 
 assert pc() <= $D8FF00
+
+freespacebyte $FF
+freecode
+
+AP_LoadBossFlags:
+    PHP
+    REP #$20
+    PHA
+    SEP #$20
+
+    ; Check "MM7S" signature.
+    LDA.l $306000
+    CMP #$4D
+    BNE .initialize
+
+    LDA.l $306001
+    CMP #$4D
+    BNE .initialize
+
+    LDA.l $306002
+    CMP #$37
+    BNE .initialize
+
+    LDA.l $306003
+    CMP #$53
+    BNE .initialize
+
+    ; Check save format version.
+    LDA.l $306004
+    CMP #$01
+    BNE .initialize
+
+    ; Valid save: restore boss flags.
+    LDA.l !AP_SRAM_BOSS_FLAGS
+    STA.l !AP_BOSS_FLAGS
+
+    BRA .done
+
+.initialize:
+    ; Invalidate any existing signature.
+    LDA #$00
+    STA.l $306000
+
+    ; New save: no bosses defeated.
+    STA.l !AP_SRAM_BOSS_FLAGS
+
+    ; Save format version.
+    LDA #$01
+    STA.l $306004
+
+    ; Write "M7S" first.
+    LDA #$4D
+    STA.l $306001
+
+    LDA #$37
+    STA.l $306002
+
+    LDA #$53
+    STA.l $306003
+
+    ; Write the initial "M" last.
+    ; This marks initialization as complete.
+    LDA #$4D
+    STA.l $306000
+
+.done:
+    REP #$20
+    PLA
+    PLP
+    RTL
