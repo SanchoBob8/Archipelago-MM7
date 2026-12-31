@@ -4,6 +4,8 @@ Status: Playable pre-release
 
 ## Features
 
+* (New) Automatic SRAM saving, allowing players to quit and resume without relying on savestates.
+
 * Robot Master reward randomization
 
 * All eight Robot Master stages available from the beginning
@@ -102,8 +104,6 @@ Status: Playable pre-release
 See the included setup guide for detailed instructions.
 
 ## Current limitations
-
-* The vanilla password system does not preserve Archipelago items, checks, or progression. Use emulator save states when stopping and resuming a game.
 
 * On-screen item receive messages are not currently implemented.
 

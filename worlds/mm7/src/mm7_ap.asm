@@ -3,6 +3,59 @@
 
 hirom
 
+; Expand the original 2 MiB HiROM to 4 MiB.
+freespacebyte $FF
+
+org $FFFFFF
+    db $FF
+
+; Update the ROM-size header to 4 MiB.
+org $C0FFD7
+    db $0C
+
+; SRAM configuration
+!AP_SRAM_BOSS_FLAGS          = $306005
+!AP_SRAM_WILY_FLAGS          = $306006
+!AP_SRAM_WILY_ACCESS         = $306007
+!AP_SRAM_ROBOT_MASTER_ACCESS = $306008
+!AP_SRAM_UNIQUE_ITEMS        = $306009
+!AP_SRAM_WEAPON_FLAGS        = $30600A
+!AP_SRAM_RECV_INDEX          = $30600C
+!AP_SRAM_BEAT                = $30600E
+!AP_SRAM_LIVES               = $30600F
+!AP_SRAM_ETANKS              = $306010
+!AP_SRAM_WTANKS              = $306011
+!AP_SRAM_STANKS              = $306012
+!AP_SRAM_BOLTS               = $306013
+!AP_SRAM_PICKUP_CHECKS       = $306015 ; 9 bytes, through $30601D
+
+; Additional persistent Archipelago event flags.
+!AP_SRAM_RUSH_FLAGS            = $30601E
+!AP_SRAM_ITEM_FLAGS            = $30601F
+!AP_SRAM_MEGA_FLAGS            = $306020
+!AP_SRAM_MISC_FLAGS            = $306021
+!AP_SRAM_PROTO_CHECKS          = $306022
+!AP_SRAM_PROTO_ITEMS           = $306023
+!AP_SRAM_BOSS_RUSH_FLAGS       = $306024
+!AP_SRAM_GOAL_FLAGS            = $306025
+
+org $C0FFD6
+    db $02
+
+org $C0FFD8
+    db $03
+
+; ============================================
+; Disable vanilla SRAM write probe
+; ============================================
+
+org $C39084
+    BRA $C39093
+    NOP
+    NOP
+
+assert pc() == $C39088
+
 ; ============================================
 ; AP WRAM layout
 ; Using $7E1FA1-$7E1FDF.
@@ -50,6 +103,11 @@ hirom
 ; Persistent Split-mode boss-rush completion bitmap.
 ; One bit per Robot Master rematch.
 !AP_BOSS_RUSH_FLAGS = $7E1FCA
+
+; Weapon and Rush equipment ownership (11 bits).
+!AP_WEAPON_FLAGS = $7E1FCB
+
+!AP_SAVE_READY = $7E1FCD ; 16-bit initialization marker
 
 org $C07A9D
     JSL AP_BossRushCompleteHook
@@ -197,10 +255,6 @@ org $C03DF6
 ; New-game setup
 ; ============================================
 
-; ============================================
-; New-game setup
-; ============================================
-
 org $C00C22
     JSL AP_ClearRuntime
     JSL AP_InitIntroStageFlag
@@ -217,11 +271,11 @@ org $C00C22
     ; Set resources after all initialization.
     JSL AP_SetStartingResources
 
-    ; Replace the remaining vanilla initialization, including:
-    ;   STZ $0BA6
-    ;   STZ $0BA7
+    ; Restore defeated bosses from SRAM.
+    JSL AP_LoadBossFlags
+
     fillbyte $EA
-    fill $0A
+    fill $06
 
 assert pc() == $C00C48
 ; Vanilla RTS remains at $C00C48.
@@ -624,6 +678,17 @@ org $C35117
     NOP
     NOP
     NOP
+
+; ============================================
+; Save progress when Beat consumes a whistle
+; ============================================
+
+org $C13235
+    JSL AP_BeatWhistleConsumedHook
+    NOP
+    NOP
+
+assert pc() == $C1323B
 
 org $D8CE8D
     JML AP_BeatRewardCheck
@@ -1583,6 +1648,9 @@ AP_StageExitAPOnlyBossGate:
     ORA.l !AP_BOSS_FLAGS
     STA.l !AP_BOSS_FLAGS
 
+    ; SRAM: persist the defeated boss bitmap.
+    JSL AP_SaveProgress
+
     PLX
     PLP
 
@@ -1595,13 +1663,9 @@ assert pc() <= $C07EC0
 org $C07EC0
 
 AP_BossRushMarkHook:
-    ; Preserve the vanilla boss-rush completion bitmap.
-    TSB $0BA5
-
-    ; Mirror the same defeated-rematch bit into AP-owned WRAM.
-    ORA.l !AP_BOSS_RUSH_FLAGS
-    STA.l !AP_BOSS_RUSH_FLAGS
-
+    ; This hook is called with JSR from bank C0.
+    ; Keep a small C0 wrapper and do the work in expanded bank E0.
+    JSL AP_RecordBossRushAndSave
     RTS
 
 AP_BossRushRestoreHook:
@@ -1827,8 +1891,11 @@ AP_StageSelectNormalFrameHook:
 AP_MainLoopHook:
     JSR $315A
     INC $00D1
-    JSL AP_CheckItemReceive
+
+    JSL AP_CheckItemReceiveAndSave
+    JSL AP_CheckResourcesAndSave
     JSL AP_UpdateVanillaWilyAvailability
+
     RTL
 
 assert pc() <= $C08000
@@ -1875,9 +1942,11 @@ AP_SetStartingResources:
     LDA.l AP_ConfigStartingBoltsHi
     STA.l $7E0BA7
 
-    ; Starting unique items are still cleared.
+    ; Initialize permanent inventory not included
+    ; in the configured starting resources.
     LDA #$00
-    STA.l $7E0BA4
+    STA.l $7E0BA3  ; Beat
+    STA.l $7E0BA4  ; Unique items
 
     PLP
     RTL
@@ -1893,11 +1962,15 @@ AP_ClearRuntime:
 .clear_loop:
     STA.l !AP_RUNTIME_START,x
     INX
-    CPX #$2A
+    CPX #$2C
     BNE .clear_loop
 
-    ; Make the precollected starting stage available before the first
-    ; stage-select tilemap is constructed.
+    ; Disable saving while runtime state is reinitialized.
+    LDA #$00
+    STA.l !AP_SAVE_READY
+    STA.l !AP_SAVE_READY+1
+
+    ; Restore the starting stage access mask.
     LDA.l AP_ConfigStartingRobotMasterAccess
     STA.l !AP_ROBOT_MASTER_ACCESS
 
@@ -2036,28 +2109,7 @@ AP_CheckItemReceive:
     JMP .give_robot_master_access
 
 .give_weapon_table:
-    SEC
-    SBC #$01
-    ASL
-    TAX
-
-    ; Save direct-page scratch pointer $00/$01 before using it.
-    REP #$20
-    LDA $00
-    PHA
-
-    LDA.l AP_WeaponAddressTable,x
-    STA $00
-
-    SEP #$20
-    LDA #$9C
-    STA ($00)
-
-    REP #$20
-    PLA
-    STA $00
-    SEP #$20
-
+    JSL AP_GrantWeaponAndRecordOwnership
     JMP .finish
 
 .give_unique_bitfield:
@@ -2085,8 +2137,9 @@ AP_CheckItemReceive:
     JMP .finish
 
 .give_proto_shield:
-    LDA #$9C
-    STA.l $7E0B95
+    ; Proto Shield is entry 12 in the equipment table.
+    LDA #$0C
+    JSL AP_GrantWeaponAndRecordOwnership
     JMP .finish
 
 .give_beat:
@@ -2261,6 +2314,7 @@ AP_WeaponAddressTable:
     dw $0B9B ; $09 Rush Coil
     dw $0B97 ; $0A Rush Search
     dw $0B99 ; $0B Rush Jet
+    dw $0B95 ; Proto Shield
 
 AP_EnsureVanillaWilyAvailable:
     ; $0B7C must be nonzero for the vanilla stage-select Wily box setup.
@@ -3319,6 +3373,9 @@ AP_WilyStageClearCheck:
 
 
 .return_to_stage_select:
+    ; Persist progression before returning to stage select.
+    JSL AP_SaveProgress
+
     ; Clear the current selection so stage select can
     ; prefer the next uncleared Wily stage.
     LDA #$00
@@ -5215,3 +5272,601 @@ AP_IsSplitWilyD:
     RTL
 
 assert pc() <= $D8FF00
+
+; Dedicated bank for AP save/load routines.
+; Original ROM ends at $DFFFFF.
+org $E00000
+
+AP_RecordBossRushAndSave:
+    ; The caller supplies an 8-bit boss-rematch mask in A.
+    ; Preserve vanilla Boss Rush completion tracking.
+    TSB $0BA5
+
+    ; Track this rematch in AP-owned WRAM and persist it.
+    ORA.l !AP_BOSS_RUSH_FLAGS
+    STA.l !AP_BOSS_RUSH_FLAGS
+    JSL AP_SaveProgress
+    RTL
+
+AP_LoadBossFlags:
+    PHP
+    REP #$20
+    PHA
+    SEP #$20
+
+    ; Check "MM7S" signature.
+    LDA.l $306000
+    CMP #$4D
+    BNE .invalid_header
+
+    LDA.l $306001
+    CMP #$4D
+    BNE .invalid_header
+
+    LDA.l $306002
+    CMP #$37
+    BNE .invalid_header
+
+    LDA.l $306003
+    CMP #$53
+    BNE .invalid_header
+
+    ; Check save format version.
+    LDA.l $306004
+    CMP #$03
+    BNE .invalid_header
+
+    BRA .valid_header
+
+.invalid_header:
+    JMP .initialize
+
+.valid_header:
+    ; Restore defeated bosses.
+    LDA.l !AP_SRAM_BOSS_FLAGS
+    STA.l !AP_BOSS_FLAGS
+
+    ; Restore completed Wily stages.
+    LDA.l !AP_SRAM_WILY_FLAGS
+    STA.l !AP_WILY_FLAGS
+
+    ; Restore Wily Access Codes.
+    LDA.l !AP_SRAM_WILY_ACCESS
+    STA.l !AP_WILY_ACCESS
+
+    ; Restore vanilla Wily stage-select availability.
+    BEQ .no_wily_access
+
+    LDA #$01
+    STA.l $7E0B7C
+
+.no_wily_access:
+    ; Restore unique item inventory.
+    LDA.l !AP_SRAM_UNIQUE_ITEMS
+    STA.l $7E0BA4
+    ; Restore Robot Master Access Codes.
+    LDA.l !AP_SRAM_ROBOT_MASTER_ACCESS
+    STA.l !AP_ROBOT_MASTER_ACCESS
+    
+    ; Restore consumable resources.
+    LDA.l !AP_SRAM_LIVES
+    STA.l $7E0B81
+
+    LDA.l !AP_SRAM_ETANKS
+    STA.l $7E0BA0
+
+    LDA.l !AP_SRAM_WTANKS
+    STA.l $7E0BA1
+
+    LDA.l !AP_SRAM_STANKS
+    STA.l $7E0BA2
+
+    ; Restore weapon ownership bitmap, receive index and bolts.
+    REP #$20
+
+    LDA.l !AP_SRAM_WEAPON_FLAGS
+    STA.l !AP_WEAPON_FLAGS
+
+    ; Restore the last received Archipelago item index.
+    LDA.l !AP_SRAM_RECV_INDEX
+    STA.l !AP_RECV_INDEX_LO
+
+    LDA.l !AP_SRAM_BOLTS
+    STA.l $7E0BA6
+
+    SEP #$20
+
+    ; Restore owned weapons with full energy.
+    JSL AP_RestoreOwnedWeapons
+
+    ; Restore Beat and remaining whistles.
+    LDA.l !AP_SRAM_BEAT
+    STA.l $7E0BA3
+
+    ; Restore additional AP location/event state (8 bytes).
+    LDA.l !AP_SRAM_RUSH_FLAGS
+    STA.l !AP_RUSH_FLAGS
+
+    LDA.l !AP_SRAM_ITEM_FLAGS
+    STA.l !AP_ITEM_FLAGS
+
+    LDA.l !AP_SRAM_MEGA_FLAGS
+    STA.l !AP_MEGA_FLAGS
+
+    LDA.l !AP_SRAM_MISC_FLAGS
+    STA.l !AP_MISC_FLAGS
+
+    LDA.l !AP_SRAM_PROTO_CHECKS
+    STA.l !AP_PROTO_CHECKS
+
+    LDA.l !AP_SRAM_PROTO_ITEMS
+    STA.l !AP_PROTO_ITEMS
+
+    LDA.l !AP_SRAM_BOSS_RUSH_FLAGS
+    STA.l !AP_BOSS_RUSH_FLAGS
+
+    LDA.l !AP_SRAM_GOAL_FLAGS
+    STA.l !AP_GOAL_FLAGS
+
+    ; The vanilla game also reads the Proto Man clue bits at $0B78.
+    ; Copy only bits 0-1 while preserving unrelated vanilla flags.
+    LDA.l !MM7_PROTO_FLAGS
+    AND #$FC
+    STA.l !MM7_PROTO_FLAGS
+    LDA.l !AP_PROTO_ITEMS
+    AND #$03
+    ORA.l !MM7_PROTO_FLAGS
+    STA.l !MM7_PROTO_FLAGS
+
+    ; Restore the 72 Pickupsanity location flags.
+    REP #$20
+
+    LDA.l !AP_SRAM_PICKUP_CHECKS
+    STA.l !AP_PICKUP_CHECKS
+
+    LDA.l !AP_SRAM_PICKUP_CHECKS+2
+    STA.l !AP_PICKUP_CHECKS+2
+
+    LDA.l !AP_SRAM_PICKUP_CHECKS+4
+    STA.l !AP_PICKUP_CHECKS+4
+
+    LDA.l !AP_SRAM_PICKUP_CHECKS+6
+    STA.l !AP_PICKUP_CHECKS+6
+
+    SEP #$20
+
+    LDA.l !AP_SRAM_PICKUP_CHECKS+8
+    STA.l !AP_PICKUP_CHECKS+8
+
+    BRA .done
+
+.initialize:
+    ; Invalidate any existing signature.
+    LDA #$00
+    STA.l $306000
+
+    ; Initialize progress.
+    STA.l !AP_SRAM_BOSS_FLAGS
+    STA.l !AP_SRAM_WILY_FLAGS
+    STA.l !AP_SRAM_WILY_ACCESS
+    STA.l !AP_SRAM_ROBOT_MASTER_ACCESS
+    STA.l !AP_SRAM_UNIQUE_ITEMS
+    ; Initialize weapon ownership.
+    STA.l !AP_SRAM_WEAPON_FLAGS
+    STA.l !AP_SRAM_WEAPON_FLAGS+1
+    ; Initialize Beat.
+    STA.l !AP_SRAM_BEAT
+    ; Save format version (v3; older saves are reinitialized).
+    LDA #$03
+    STA.l $306004
+
+    ; Write "M7S" first.
+    LDA #$4D
+    STA.l $306001
+
+    LDA #$37
+    STA.l $306002
+
+    LDA #$53
+    STA.l $306003
+
+    ; Persist initialized progress and starting resources.
+    JSL AP_SaveProgress
+
+    ; Write the initial "M" last.
+    ; This marks initialization as complete.
+    LDA #$4D
+    STA.l $306000
+
+.done:
+    REP #$20
+
+    ; Both initialization and loading are complete.
+    LDA #$A55A
+    STA.l !AP_SAVE_READY
+
+    PLA
+    PLP
+    RTL
+
+AP_SaveProgress:
+    PHP
+    REP #$20
+    PHA
+    SEP #$20
+
+    ; Save defeated Robot Masters.
+    LDA.l !AP_BOSS_FLAGS
+    STA.l !AP_SRAM_BOSS_FLAGS
+
+    ; Save completed Wily stages.
+    LDA.l !AP_WILY_FLAGS
+    STA.l !AP_SRAM_WILY_FLAGS
+
+    ; Save Wily Access Codes.
+    LDA.l !AP_WILY_ACCESS
+    STA.l !AP_SRAM_WILY_ACCESS
+
+    ; Save Robot Master Access Codes.
+    LDA.l !AP_ROBOT_MASTER_ACCESS
+    STA.l !AP_SRAM_ROBOT_MASTER_ACCESS
+
+    ; Save unique item inventory.
+    LDA.l $7E0BA4
+    STA.l !AP_SRAM_UNIQUE_ITEMS
+
+    ; Save Beat ownership and remaining whistles.
+    LDA.l $7E0BA3
+    STA.l !AP_SRAM_BEAT
+
+    ; Save consumable resources.
+    LDA.l $7E0B81
+    STA.l !AP_SRAM_LIVES
+
+    LDA.l $7E0BA0
+    STA.l !AP_SRAM_ETANKS
+
+    LDA.l $7E0BA1
+    STA.l !AP_SRAM_WTANKS
+
+    LDA.l $7E0BA2
+    STA.l !AP_SRAM_STANKS
+
+    ; Save additional AP location/event state (8 bytes).
+    LDA.l !AP_RUSH_FLAGS
+    STA.l !AP_SRAM_RUSH_FLAGS
+
+    LDA.l !AP_ITEM_FLAGS
+    STA.l !AP_SRAM_ITEM_FLAGS
+
+    LDA.l !AP_MEGA_FLAGS
+    STA.l !AP_SRAM_MEGA_FLAGS
+
+    LDA.l !AP_MISC_FLAGS
+    STA.l !AP_SRAM_MISC_FLAGS
+
+    LDA.l !AP_PROTO_CHECKS
+    STA.l !AP_SRAM_PROTO_CHECKS
+
+    LDA.l !AP_PROTO_ITEMS
+    STA.l !AP_SRAM_PROTO_ITEMS
+
+    LDA.l !AP_BOSS_RUSH_FLAGS
+    STA.l !AP_SRAM_BOSS_RUSH_FLAGS
+
+    LDA.l !AP_GOAL_FLAGS
+    STA.l !AP_SRAM_GOAL_FLAGS
+
+    ; Save weapon and Rush ownership (16 bits).
+    REP #$20
+    LDA.l !AP_WEAPON_FLAGS
+    STA.l !AP_SRAM_WEAPON_FLAGS
+
+    ; Save received item index (16 bits).
+    LDA.l !AP_RECV_INDEX_LO
+    STA.l !AP_SRAM_RECV_INDEX
+
+    ; Save 16-bit bolt count.
+    LDA.l $7E0BA6
+    STA.l !AP_SRAM_BOLTS
+
+    ; Save the 72 Pickupsanity location flags.
+    ; A is already 16-bit here.
+
+    LDA.l !AP_PICKUP_CHECKS
+    STA.l !AP_SRAM_PICKUP_CHECKS
+
+    LDA.l !AP_PICKUP_CHECKS+2
+    STA.l !AP_SRAM_PICKUP_CHECKS+2
+
+    LDA.l !AP_PICKUP_CHECKS+4
+    STA.l !AP_SRAM_PICKUP_CHECKS+4
+
+    LDA.l !AP_PICKUP_CHECKS+6
+    STA.l !AP_SRAM_PICKUP_CHECKS+6
+
+    SEP #$20
+
+    LDA.l !AP_PICKUP_CHECKS+8
+    STA.l !AP_SRAM_PICKUP_CHECKS+8
+
+    ; Restore 16-bit A before pulling the saved accumulator.
+    REP #$20
+
+    PLA
+    PLP
+    RTL
+
+AP_CheckResourcesAndSave:
+    PHP
+    REP #$20
+    PHA
+
+    ; Ignore calls before SRAM initialization.
+    LDA.l !AP_SAVE_READY
+    CMP #$A55A
+    BEQ .ready
+    JMP .done
+
+.ready:
+    SEP #$20
+
+    ; Save any change to a consumable or AP location/event flag.
+    ; Lives
+    LDA.l $7E0B81
+    CMP.l !AP_SRAM_LIVES
+    BEQ +
+    JMP .save8
++
+
+    ; E-Tanks
+    LDA.l $7E0BA0
+    CMP.l !AP_SRAM_ETANKS
+    BEQ +
+    JMP .save8
++
+
+    ; W-Tanks
+    LDA.l $7E0BA1
+    CMP.l !AP_SRAM_WTANKS
+    BEQ +
+    JMP .save8
++
+
+    ; S-Tanks
+    LDA.l $7E0BA2
+    CMP.l !AP_SRAM_STANKS
+    BEQ +
+    JMP .save8
++
+
+    ; Rush Flags
+    LDA.l !AP_RUSH_FLAGS
+    CMP.l !AP_SRAM_RUSH_FLAGS
+    BEQ +
+    JMP .save8
++
+
+    ; Item Flags
+    LDA.l !AP_ITEM_FLAGS
+    CMP.l !AP_SRAM_ITEM_FLAGS
+    BEQ +
+    JMP .save8
++
+
+    ; Mega Flags
+    LDA.l !AP_MEGA_FLAGS
+    CMP.l !AP_SRAM_MEGA_FLAGS
+    BEQ +
+    JMP .save8
++
+
+    ; Misc Flags
+    LDA.l !AP_MISC_FLAGS
+    CMP.l !AP_SRAM_MISC_FLAGS
+    BEQ +
+    JMP .save8
++
+
+    ; Proto Checks
+    LDA.l !AP_PROTO_CHECKS
+    CMP.l !AP_SRAM_PROTO_CHECKS
+    BEQ +
+    JMP .save8
++
+
+    ; Proto Items
+    LDA.l !AP_PROTO_ITEMS
+    CMP.l !AP_SRAM_PROTO_ITEMS
+    BEQ +
+    JMP .save8
++
+
+    ; Boss Rush Flags
+    LDA.l !AP_BOSS_RUSH_FLAGS
+    CMP.l !AP_SRAM_BOSS_RUSH_FLAGS
+    BEQ +
+    JMP .save8
++
+
+    ; Goal Flags
+    LDA.l !AP_GOAL_FLAGS
+    CMP.l !AP_SRAM_GOAL_FLAGS
+    BEQ +
+    JMP .save8
++
+
+    ; Bolts (16-bit)
+    REP #$20
+    LDA.l $7E0BA6
+    CMP.l !AP_SRAM_BOLTS
+    BNE .save16
+
+    ; Check whether any Pickupsanity flag changed.
+    LDA.l !AP_PICKUP_CHECKS
+    CMP.l !AP_SRAM_PICKUP_CHECKS
+    BNE .save16
+
+    LDA.l !AP_PICKUP_CHECKS+2
+    CMP.l !AP_SRAM_PICKUP_CHECKS+2
+    BNE .save16
+
+    LDA.l !AP_PICKUP_CHECKS+4
+    CMP.l !AP_SRAM_PICKUP_CHECKS+4
+    BNE .save16
+
+    LDA.l !AP_PICKUP_CHECKS+6
+    CMP.l !AP_SRAM_PICKUP_CHECKS+6
+    BNE .save16
+
+    SEP #$20
+
+    LDA.l !AP_PICKUP_CHECKS+8
+    CMP.l !AP_SRAM_PICKUP_CHECKS+8
+    BNE .save8
+
+    REP #$20
+    BRA .done
+
+.save8:
+    REP #$20
+
+.save16:
+    ; Only write when a persisted value changed.
+    JSL AP_SaveProgress
+
+.done:
+    PLA
+    PLP
+    RTL
+
+AP_CheckItemReceiveAndSave:
+    PHP
+    REP #$20
+    PHA
+
+    ; Do not process AP items before SRAM restoration.
+    LDA.l !AP_SAVE_READY
+    CMP #$A55A
+    BNE .done
+
+    SEP #$20
+
+    LDA.l !AP_EXECUTE_FLAG
+    BEQ .done
+
+    JSL AP_CheckItemReceive
+    JSL AP_SaveProgress
+
+.done:
+    REP #$20
+    PLA
+    PLP
+    RTL
+
+AP_GrantWeaponAndRecordOwnership:
+    ; A = AP item ID ($01-$0B).
+    ; A and X are 8-bit on entry.
+
+    ; Convert item ID to a zero-based table offset.
+    SEC
+    SBC #$01
+    ASL
+    TAX
+
+    ; Record ownership in our 16-bit bitmap.
+    REP #$20
+
+    LDA.l AP_WeaponBitMaskTable,x
+    ORA.l !AP_WEAPON_FLAGS
+    STA.l !AP_WEAPON_FLAGS
+
+    ; Grant the weapon using the existing vanilla address table.
+    ; Preserve the direct-page pointer $00/$01.
+    LDA $00
+    PHA
+
+    LDA.l AP_WeaponAddressTable,x
+    STA $00
+
+    SEP #$20
+
+    LDA #$9C
+    STA ($00)
+
+    ; Restore the direct-page pointer.
+    REP #$20
+    PLA
+    STA $00
+
+    SEP #$20
+    RTL
+
+
+AP_WeaponBitMaskTable:
+    dw $0001  ; Freeze Cracker
+    dw $0002  ; Danger Wrap
+    dw $0004  ; Thunder Bolt
+    dw $0008  ; Junk Shield
+    dw $0010  ; Slash Claw
+    dw $0020  ; Wild Coil
+    dw $0040  ; Noise Crush
+    dw $0080  ; Scorch Wheel
+    dw $0100  ; Rush Coil
+    dw $0200  ; Rush Search
+    dw $0400  ; Rush Jet
+    dw $0800  ; Proto Shield
+
+AP_RestoreOwnedWeapons:
+    PHP
+    REP #$30
+    PHA
+    PHX
+
+    ; 11 entries, 2 bytes each.
+    LDX #$0000
+
+.loop:
+    ; Check whether this weapon is owned.
+    LDA.l AP_WeaponBitMaskTable,x
+    AND.l !AP_WEAPON_FLAGS
+    BEQ .next
+
+    ; Get the vanilla WRAM address for this weapon.
+    LDA.l AP_WeaponAddressTable,x
+
+    ; Preserve table index before using X as address.
+    PHX
+    TAX
+
+    ; Restore weapon with full energy.
+    SEP #$20
+    LDA #$9C
+    STA.l $7E0000,x
+    REP #$20
+
+    ; Restore table index.
+    PLX
+
+.next:
+    INX
+    INX
+    CPX #$0018
+    BCC .loop
+
+    PLX
+    PLA
+    PLP
+    RTL
+
+AP_BeatWhistleConsumedHook:
+    ; Preserve vanilla behavior.
+    DEC $0BA3
+    INC $0BFB
+
+    ; Save updated whistle count.
+    JSL AP_SaveProgress
+
+    RTL
+
+assert pc() <= $E10000

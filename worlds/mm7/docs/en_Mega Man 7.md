@@ -4,6 +4,11 @@
 
 A template can be found with the last release. It can also be generated using the Option Creator tool in the Archipelago Launcher.
 
+## About the SRAM Save system
+The patch uses SRAM to automatically save the player's progress, allowing games to be resumed without savestates.
+
+Most emulators associate SRAM save files with the ROM's filename. It is therefore recommended to keep the original seed-specific filename rather than renaming multiple ROMs to the same name. This prevents a new seed from accidentally loading progress from a previous one.
+
 ## What does randomization do to this game?
 
 Mega Man 7 randomizes the following into the multiworld:
@@ -365,6 +370,5 @@ The goal is to defeat Wily Capsule.
 
 This is a playable pre-release.
 
-* The vanilla password system does not preserve Archipelago items, checks, or progression. Use emulator save states to resume a game after closing the emulator.
 * On-screen item receive messages are not currently implemented.
 * The Wily stage letter on the stage-select screen may use a different color depending on the most recently displayed Robot Master name. This is a cosmetic issue.
